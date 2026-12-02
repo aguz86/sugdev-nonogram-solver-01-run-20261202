@@ -8,41 +8,33 @@ that answers all ten instances of a drawn set in a single run.
 ## Method
 
 Exact line solving by forward/backward dynamic programming, iterated to a
-fixpoint over a work queue, then **probing**: every unknown cell is tried
-both ways — a trial that contradicts forces the other value, and cells
-decided identically in both trials are forced (on a contradiction the
-whole surviving trial grid is adopted). Medium puzzles (under 2500 cells)
-get a full probing sweep, repeated until a pass moves nothing; large
-puzzles keep a cheap candidate probing over the most constrained lines.
-After probing, a deterministic depth-first search branches on whole-line
-placements of the line with the fewest placements (up to 128) or on the
-unknown cell of that line whose fill fraction — the share of the line's
-valid placements that fill it — is farthest from one half, likeliest
-value first. Work is budgeted by a fixed work count (per-puzzle caps, so
-one hard puzzle cannot starve the rest), never by the wall clock, so two
-runs write identical bytes. Only the perpendicular lines crossing cells a
-branch newly sets are re-solved, which keeps each search node cheap.
+fixpoint over a work queue, then **loopy belief propagation** (sum-product)
+on the factor graph whose factors are the row/column line constraints.
+Messages are log-odds; a factor's message to a cell is the line's weighted
+marginal — computed by a weighted forward/backward DP — with the cell's own
+message divided out (the cavity), so no information is double-counted.
+Beliefs are the product of the row and column messages. A **decimation**
+depth-first search then branches on the most-confident unknown cell,
+believed value first, propagating after each decision, over a config
+sequence of (iterations, damping) pairs. The placement search from the
+previous version (whole-line placements of the most-constrained line)
+remains as a fallback, and every solved grid is verified against the
+clues before it is used. Work is budgeted by fixed counts (per-config and
+whole-set node budgets, per-puzzle work caps), never by the wall clock,
+so two runs write identical bytes.
 
 ## Results (kit practice set, `grade-local --driver process`)
 
-- **Score 600,000** — 6 of 10 instances solved (i001–i006), each worth
-  1,000,000 points; the other four are answered in format but do not
-  satisfy every clue.
+- **Score 1,000,000** — 10 of 10 instances solved, each worth
+  1,000,000 points.
 - **House baseline (line-guess 1.0.0): 200,000** — this entry beats it.
-- **Wall time 8.3 s / 8.8 s** of the 60 s budget (slowest run 15% of
+- **Wall time 1.6 s / 1.7 s** of the 60 s budget (slowest run 3% of
   budget); the two grading executions reproduce byte for byte.
 - **Eligible: ranked yes, prize yes.**
-- Two freshly generated sets (same generator, new random seeds) also
-  score 6/10 in ~8 s each, so the result is not a fluke of the practice
-  draw (the previous version scored 5/10 on practice, 4/10 and 5/10 on
-  those fresh sets).
-
-The loose random instances at 60+ cells a side resist even full probing
-almost entirely (propagation plus probing determines ~0.1% of cells on
-the 61x66 — a full probing sweep decides a single cell), and plain
-depth-first search cannot crack them inside the work budget; the small
-and both medium instances are solved exactly. That is the honest limit
-of this entry.
+- Three freshly generated sets (same generator, new random seeds) score
+  10/10, 10/10 and 7/10 in 8 s, 2 s and 17 s, so the result is general
+  and not a fluke of the practice draw (the previous version scored 6/10
+  on practice and 4–5/10 on fresh sets).
 
 ## Run
 

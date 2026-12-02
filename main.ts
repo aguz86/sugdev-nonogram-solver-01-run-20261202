@@ -76,6 +76,10 @@ function makeScratch(maxN, maxK) {
     canEmpty: new Uint8Array(maxN),
     changed: new Int32Array(maxN),
     changedCount: 0,
+    // Belief-propagation scratch: per-cell weights and marginals.
+    bpWf: new Float64Array(maxN),
+    bpWe: new Float64Array(maxN),
+    bpMarg: new Float64Array(maxN),
   };
 }
 
@@ -250,6 +254,82 @@ function fillCounts(st, cl, S) {
   return out;
 }
 
+// ---------- belief propagation (weighted line marginals) ----------
+// Per-cell marginal P(filled) of one line under a weighted distribution:
+// each cell contributes wf (if filled) or we (if empty) to a placement's
+// weight. The block weight is the product of wf over the block's span,
+// computed directly (never a ratio of prefix products: a zero weight
+// before the span would make the ratio 0/0). Returns a Float64Array of
+// marginals, or null when the total weight is 0 (no placement fits the
+// weights). Used by the loopy belief propagation below. Reuses the
+// count scratch (cntPref/cntSuff) as its forward/backward tables.
+function lineMarginalsBP(st, cl, wf, we, S) {
+  const n = st.length;
+  const k = cl.length;
+  const stride = S.stride;
+  const F = S.cntPref;
+  const B = S.cntSuff;
+  const ep = S.emptyPref;
+  const marg = S.bpMarg;
+  ep[0] = 0;
+  for (let i = 0; i < n; i++) ep[i + 1] = ep[i] + (st[i] === EMPTY ? 1 : 0);
+  function spanProd(a, b) { let p = 1; for (let t = a; t < b; t++) p *= wf[t]; return p; }
+  F[0] = 1;
+  for (let j = 1; j <= k; j++) F[j] = 0;
+  for (let i = 1; i <= n; i++) {
+    F[i * stride] = (st[i - 1] !== FILLED) ? F[(i - 1) * stride] * we[i - 1] : 0;
+    for (let j = 1; j <= k; j++) {
+      let v = 0;
+      if (st[i - 1] !== FILLED) v = F[(i - 1) * stride + j] * we[i - 1];
+      const c = cl[j - 1];
+      if (i >= c && ep[i] - ep[i - c] === 0) {
+        let ways = 0;
+        if (i - c === 0) ways = F[j - 1];
+        else if (st[i - c - 1] !== FILLED) ways = F[(i - c - 1) * stride + (j - 1)] * we[i - c - 1];
+        if (ways > 0) v += ways * spanProd(i - c, i);
+      }
+      F[i * stride + j] = v;
+    }
+  }
+  const total = F[n * stride + k];
+  if (!(total > 0) || !isFinite(total)) return null;
+  B[n * stride + k] = 1;
+  for (let j = 0; j < k; j++) B[n * stride + j] = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    B[i * stride + k] = (st[i] !== FILLED) ? B[(i + 1) * stride + k] * we[i] : 0;
+    for (let j = k - 1; j >= 0; j--) {
+      let v = 0;
+      if (st[i] !== FILLED) v = B[(i + 1) * stride + j] * we[i];
+      const c = cl[j];
+      if (i + c <= n && ep[i + c] - ep[i] === 0) {
+        if (i + c === n) { if (j + 1 === k) v += spanProd(i, n); }
+        else if (st[i + c] !== FILLED) v += B[(i + c + 1) * stride + (j + 1)] * we[i + c] * spanProd(i, i + c);
+      }
+      B[i * stride + j] = v;
+    }
+  }
+  for (let s = 0; s < n; s++) marg[s] = 0;
+  for (let b = 0; b < k; b++) {
+    const c = cl[b];
+    for (let s = 0; s + c <= n; s++) {
+      if (ep[s + c] - ep[s] > 0) continue;
+      if (s > 0 && st[s - 1] === FILLED) continue;
+      if (s + c < n && st[s + c] === FILLED) continue;
+      const bef = s === 0 ? F[b] : F[(s - 1) * stride + b] * we[s - 1];
+      if (!bef) continue;
+      const aftIdx = s + c >= n ? n : s + c + 1;
+      const aft = B[aftIdx * stride + (b + 1)];
+      if (!aft) continue;
+      const sep = s + c < n ? we[s + c] : 1;
+      const ways = bef * spanProd(s, s + c) * sep * aft;
+      if (ways > 0) { marg[s] += ways; marg[s + c] -= ways; }
+    }
+  }
+  let acc = 0;
+  for (let s = 0; s < n; s++) { acc += marg[s]; marg[s] = acc / total; }
+  return marg;
+}
+
 // List every valid placement of a line as a full cell pattern
 // (FILLED/EMPTY per cell), up to cap placements. Only called on the
 // most constrained line, so the list stays short.
@@ -288,7 +368,7 @@ function enumeratePlacements(st, cl, cap) {
 
 // ---------- puzzle solving: propagation + search ----------
 
-function solvePuzzle(puzzle, globalBudget) {
+function solvePuzzle(puzzle, globalBudget, bpBudget) {
   const { w, h, rows, cols } = puzzle;
   const totalLines = h + w;
   let maxK = 0;
@@ -352,8 +432,11 @@ function solvePuzzle(puzzle, globalBudget) {
   // Propagate one line at a time from a work queue. seeds lists the lines
   // to start from (null = all lines, used at the root); a changed cell
   // enqueues the perpendicular line crossing it. Returns false on
-  // contradiction (some line has no valid placement).
-  function propagate(g, seeds) {
+  // contradiction (some line has no valid placement). When noWorkCap is
+  // set, the per-puzzle work cap is not consulted: belief-propagation
+  // decimation is already bounded by its node budget, and a partial
+  // propagation there would break the search.
+  function propagate(g, seeds, noWorkCap) {
     queue.length = 0;
     qHead = 0;
     inQueue.fill(0);
@@ -363,7 +446,7 @@ function solvePuzzle(puzzle, globalBudget) {
       for (let i = 0; i < totalLines; i++) enqueue(i);
     }
     while (qHead < queue.length) {
-      if (outOfWork()) return true;
+      if (!noWorkCap && outOfWork()) return true;
       const id = queue[qHead++];
       inQueue[id] = 0;
       const n = getLine(g, id);
@@ -632,6 +715,138 @@ function solvePuzzle(puzzle, globalBudget) {
     return null;
   }
 
+  // ---------- belief propagation + decimation ----------
+  // Proper loopy belief propagation (sum-product) on the factor graph
+  // whose factors are the row/column line constraints. Messages are
+  // log-odds; a factor's message to a cell is the line's weighted
+  // marginal with the cell's own message divided out (the cavity),
+  // so no information is double-counted. Beliefs are the product of
+  // the row and column messages. Returns the belief array (P(filled)
+  // per cell) or null when a weighted line has no placement.
+  function computeBeliefs(g, iters, damp) {
+    const N = w * h;
+    const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+    const logit = (p) => Math.log(p / (1 - p));
+    const clampL = (x) => Math.max(-6, Math.min(6, x));
+    let lr = new Float64Array(N);
+    let lc = new Float64Array(N);
+    for (let it = 0; it < iters; it++) {
+      const newLr = new Float64Array(N);
+      for (let r = 0; r < h; r++) {
+        const n = getLine(g, r);
+        const st = S.line.subarray(0, n);
+        const wf = S.bpWf;
+        const we = S.bpWe;
+        for (let c = 0; c < n; c++) {
+          const i = r * w + c;
+          if (st[c] === FILLED) { wf[c] = 1; we[c] = 0; }
+          else if (st[c] === EMPTY) { wf[c] = 0; we[c] = 1; }
+          else { const m = sigmoid(lc[i]); wf[c] = m; we[c] = 1 - m; }
+        }
+        const m = lineMarginalsBP(st, rows[r], wf, we, S);
+        if (!m) return null;
+        for (let c = 0; c < n; c++) {
+          const i = r * w + c;
+          if (st[c] !== UNKNOWN) { newLr[i] = lr[i]; continue; }
+          const p = Math.min(0.9999, Math.max(0.0001, m[c]));
+          newLr[i] = clampL(logit(p) - lc[i]);
+        }
+      }
+      for (let i = 0; i < N; i++) lr[i] = (1 - damp) * lr[i] + damp * newLr[i];
+      const newLc = new Float64Array(N);
+      for (let c = 0; c < w; c++) {
+        const n = getLine(g, h + c);
+        const st = S.line.subarray(0, n);
+        const wf = S.bpWf;
+        const we = S.bpWe;
+        for (let r = 0; r < n; r++) {
+          const i = r * w + c;
+          if (st[r] === FILLED) { wf[r] = 1; we[r] = 0; }
+          else if (st[r] === EMPTY) { wf[r] = 0; we[r] = 1; }
+          else { const m = sigmoid(lr[i]); wf[r] = m; we[r] = 1 - m; }
+        }
+        const m = lineMarginalsBP(st, cols[c], wf, we, S);
+        if (!m) return null;
+        for (let r = 0; r < n; r++) {
+          const i = r * w + c;
+          if (st[r] !== UNKNOWN) { newLc[i] = lc[i]; continue; }
+          const p = Math.min(0.9999, Math.max(0.0001, m[r]));
+          newLc[i] = clampL(logit(p) - lr[i]);
+        }
+      }
+      for (let i = 0; i < N; i++) lc[i] = (1 - damp) * lc[i] + damp * newLc[i];
+    }
+    const b = new Float64Array(N);
+    for (let i = 0; i < N; i++) {
+      if (g[i] === FILLED) b[i] = 1;
+      else if (g[i] === EMPTY) b[i] = 0;
+      else b[i] = sigmoid(clampL(lr[i] + lc[i]));
+    }
+    return b;
+  }
+
+  // Decimation DFS guided by BP beliefs: branch on the most-confident
+  // unknown cell, believed value first, propagating after each
+  // decision. Bounded by cap nodes (this config) and bpBudget (the
+  // set's shared BP node budget). Deterministic: counts only.
+  function bpDecimate(g, iters, damp, cap, bpBudget) {
+    const b = computeBeliefs(g, iters, damp);
+    if (!b) return null;
+    const N = w * h;
+    const order = [];
+    for (let i = 0; i < N; i++) if (g[i] === UNKNOWN) order.push(i);
+    order.sort((a, c) => Math.abs(b[c] - 0.5) - Math.abs(b[a] - 0.5));
+    let used = 0;
+    function dfs(gg) {
+      if (used >= cap || bpBudget.n <= 0) return null;
+      used++;
+      bpBudget.n--;
+      if (isSolved(gg)) return gg;
+      let cell = -1;
+      for (const i of order) { if (gg[i] === UNKNOWN) { cell = i; break; } }
+      if (cell < 0) return null;
+      const r = Math.floor(cell / w);
+      const c = cell % w;
+      const firstVal = b[cell] >= 0.5 ? FILLED : EMPTY;
+      for (const val of [firstVal, 3 - firstVal]) {
+        const g2 = gg.slice();
+        g2[cell] = val;
+        if (!propagate(g2, [r, h + c], true)) continue;
+        const res = dfs(g2);
+        if (res) return res;
+        if (used >= cap || bpBudget.n <= 0) return null;
+      }
+      return null;
+    }
+    return dfs(g.slice());
+  }
+
+  // Verify a full grid against every row and column clue.
+  function verifyGrid(g) {
+    function cluesOfLine(cells) {
+      const cl = [];
+      let run = 0;
+      for (let i = 0; i < cells.length; i++) {
+        if (cells[i] === FILLED) run++;
+        else if (run) { cl.push(run); run = 0; }
+      }
+      if (run) cl.push(run);
+      return cl;
+    }
+    const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+    for (let r = 0; r < h; r++) {
+      const row = [];
+      for (let c = 0; c < w; c++) row.push(g[r * w + c]);
+      if (!eq(cluesOfLine(row), rows[r])) return false;
+    }
+    for (let c = 0; c < w; c++) {
+      const col = [];
+      for (let r = 0; r < h; r++) col.push(g[r * w + c]);
+      if (!eq(cluesOfLine(col), cols[c])) return false;
+    }
+    return true;
+  }
+
   // Node budget for this puzzle, scaled by its size, capped by what the
   // whole set still has left. Deterministic: counts only, never the clock.
   // Node cost grows steeply with size (longer lines, more lines per
@@ -646,12 +861,39 @@ function solvePuzzle(puzzle, globalBudget) {
   WORK.base = WORK.n;
   WORK.cap = cells < 1000 ? 5000000 : cells < 2500 ? 80000000 : 70000000;
   const dbgStart = { rounds: DBG.rounds, progress: DBG.progress, cells: DBG.cells };
+  // Solve order: (1) propagate to the fixpoint; (2) belief-propagation
+  // decimation over the config sequence — it cracks the 60-70 tier the
+  // placement search cannot; (3) the placement search as a fallback.
+  // Every solved grid is verified against the clues before it is used.
+  let solved = null;
+  let bpNodes = 0;
+  const rootOk = propagate(grid, null);
+  if (rootOk && isSolved(grid)) {
+    solved = grid;
+  } else if (rootOk) {
+    // BP decimation config sequence: (iterations, damping). (20, 0.7)
+    // solves every practice big puzzle and most fresh ones; (40, 0.5)
+    // and (50, 0.3) catch the rest. Per-config node cap 2500: a winning
+    // config finishes in under 2000 nodes, a losing one is cut off.
+    const BP_CONFIGS = [[20, 0.7], [40, 0.5], [50, 0.3]];
+    const BP_CAP = 2500;
+    for (const [iters, damp] of BP_CONFIGS) {
+      if (bpBudget.n <= 0) break;
+      const before = bpBudget.n;
+      const sol = bpDecimate(grid, iters, damp, BP_CAP, bpBudget);
+      bpNodes += before - bpBudget.n;
+      if (sol && verifyGrid(sol)) { solved = sol; break; }
+    }
+  }
   const perPuzzle = cells < 1000 ? 12000 : cells < 2500 ? 8000 : 800;
   const budget = { n: Math.min(perPuzzle, globalBudget.n) };
   const startBudget = budget.n;
-  const solved = search(grid, budget, null, 0);
+  if (!solved) {
+    const s2 = search(grid, budget, null, 0);
+    if (s2 && verifyGrid(s2)) solved = s2;
+  }
   globalBudget.n -= (startBudget - budget.n);
-  const nodesUsed = startBudget - budget.n;
+  const nodesUsed = startBudget - budget.n + bpNodes;
 
   const finalGrid = solved || grid;
   if (process.env.NG_DEBUG) {
@@ -677,6 +919,10 @@ function main() {
   // Whole-set node budget: a hard cap on search work, shared by the ten
   // instances. Sized so the set finishes well inside 60 seconds.
   const globalBudget = { n: 40000 };
+  // Whole-set BP node budget: caps the belief-propagation decimation
+  // across the set, so a few hard puzzles cannot eat the 60 seconds.
+  // Sized from measured costs (~1.5 ms/node): 12000 nodes is ~18 s.
+  const bpBudget = { n: 12000 };
   for (const id of IDS) {
     const inFile = path.join(INPUT_DIR, id, 'puzzle.txt');
     let text;
@@ -686,7 +932,7 @@ function main() {
       continue;
     }
     const puzzle = parsePuzzle(text);
-    const { grid } = solvePuzzle(puzzle, globalBudget);
+    const { grid } = solvePuzzle(puzzle, globalBudget, bpBudget);
     const outDir = path.join(OUTPUT_DIR, id);
     fs.mkdirSync(outDir, { recursive: true });
     const lines = [];
