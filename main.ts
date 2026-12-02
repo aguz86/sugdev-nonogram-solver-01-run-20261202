@@ -3,10 +3,13 @@
 // Reads /input/<id>/puzzle.txt for i001..i010, writes /output/<id>/solution.txt.
 //
 // Method: exact line solving by forward/backward dynamic programming,
-// iterated to a fixpoint, then deterministic depth-first search that
+// iterated to a fixpoint, then probing (each unknown cell tried both
+// ways; contradictions force values, and cells decided identically in
+// both trials are forced), then deterministic depth-first search that
 // branches on whole-line placements of the most constrained line.
-// Work is budgeted by a fixed node count, never by the clock, so two runs
-// write identical bytes. Node 22, standard library only, no dependencies.
+// Work is budgeted by a fixed work count, never by the clock, so two
+// runs write identical bytes. Node 22, standard library only, no
+// dependencies.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -22,6 +25,18 @@ const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008', 'i0
 const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
+
+// Deterministic work budget. Every line DP costs n*(k+1) work units,
+// counted in WORK (module level: one set per process). The cap is on
+// work, never on the clock, so two runs write identical bytes. The cap
+// is PER PUZZLE (base/cap reset in solvePuzzle) so one hard puzzle
+// cannot starve the rest of the set; propagate stops early (soundly,
+// returning a partial state) once the puzzle's cap is hit.
+const WORK = { n: 0, base: 0, cap: 500000000 };
+function outOfWork() { return WORK.n - WORK.base >= WORK.cap; }
+// Debug counters (stderr only, NG_DEBUG=1): probe rounds, probe cells
+// that made progress, total probe cells tried.
+const DBG = { rounds: 0, progress: 0, cells: 0 };
 
 // ---------- parsing ----------
 
@@ -54,6 +69,8 @@ function makeScratch(maxN, maxK) {
     cntPref: new Float64Array((maxN + 1) * stride),
     cntSuff: new Float64Array((maxN + 1) * stride),
     emptyPref: new Int32Array(maxN + 1),
+    diff: new Int32Array(maxN + 1),
+    fdiff: new Float64Array(maxN + 1),
     line: new Uint8Array(maxN),
     canFill: new Uint8Array(maxN),
     canEmpty: new Uint8Array(maxN),
@@ -115,6 +132,8 @@ function lineSolve(st, cl, S) {
   // Per-cell possibilities.
   const canFill = S.canFill;
   const canEmpty = S.canEmpty;
+  const diff = S.diff;
+  for (let p = 0; p <= n; p++) diff[p] = 0;
   for (let p = 0; p < n; p++) { canFill[p] = 0; canEmpty[p] = 0; }
   for (let p = 0; p < n; p++) {
     if (st[p] === FILLED) continue;
@@ -132,9 +151,12 @@ function lineSolve(st, cl, S) {
       if (!before) continue;
       const afterIdx = s + c >= n ? n : s + c + 1;
       if (!suff[afterIdx * stride + (b + 1)]) continue;
-      for (let t = s; t < s + c; t++) canFill[t] = 1;
+      diff[s]++;
+      diff[s + c]--;
     }
   }
+  let acc = 0;
+  for (let p = 0; p < n; p++) { acc += diff[p]; canFill[p] = acc > 0 ? 1 : 0; }
 
   let changed = 0;
   for (let p = 0; p < n; p++) {
@@ -153,6 +175,7 @@ function lineSolve(st, cl, S) {
 function countLine(st, cl, S) {
   const n = st.length;
   const k = cl.length;
+  WORK.n += n * (k + 1);
   const stride = S.stride;
   const cp = S.cntPref;
   const cs = S.cntSuff;
@@ -198,11 +221,14 @@ function countLine(st, cl, S) {
 function fillCounts(st, cl, S) {
   const n = st.length;
   const k = cl.length;
+  WORK.n += n * (k + 1);
   const stride = S.stride;
   const cp = S.cntPref;
   const cs = S.cntSuff;
   const ep = S.emptyPref;
   const out = new Float64Array(n);
+  const fdiff = S.fdiff;
+  for (let p = 0; p <= n; p++) fdiff[p] = 0;
   for (let b = 0; b < k; b++) {
     const c = cl[b];
     for (let s = 0; s + c <= n; s++) {
@@ -215,9 +241,12 @@ function fillCounts(st, cl, S) {
       const after = cs[afterIdx * stride + (b + 1)];
       if (!after) continue;
       const ways = before * after;
-      for (let t = s; t < s + c; t++) out[t] += ways;
+      fdiff[s] += ways;
+      fdiff[s + c] -= ways;
     }
   }
+  let acc = 0;
+  for (let p = 0; p < n; p++) { acc += fdiff[p]; out[p] = acc; }
   return out;
 }
 
@@ -253,6 +282,7 @@ function enumeratePlacements(st, cl, cap) {
     }
   }
   rec(0, 0);
+  WORK.n += out.length * n;
   return out;
 }
 
@@ -333,9 +363,11 @@ function solvePuzzle(puzzle, globalBudget) {
       for (let i = 0; i < totalLines; i++) enqueue(i);
     }
     while (qHead < queue.length) {
+      if (outOfWork()) return true;
       const id = queue[qHead++];
       inQueue[id] = 0;
       const n = getLine(g, id);
+      WORK.n += n * (lineClues(id).length + 1);
       const res = lineSolve(S.line.subarray(0, n), lineClues(id), S);
       if (res < 0) return false;
       if (res > 0) {
@@ -350,6 +382,162 @@ function solvePuzzle(puzzle, globalBudget) {
     return true;
   }
 
+  // ---------- probing (stronger than line solving alone) ----------
+  // A probe tries one unknown cell both ways. A trial that contradicts
+  // forces the other value; cells decided identically in both trials
+  // are forced in every solution. All sound: the current grid is
+  // extendable to a solution (the planted one), so a contradiction
+  // under an assumption refutes that assumption. Trials run on copies,
+  // seeded from the two lines crossing the probe cell.
+
+  function trial(g, id, p, val) {
+    const g2 = g.slice();
+    setCell(g2, id, p, val);
+    const seeds = id < h ? [id, h + p] : [p, id];
+    const ok = propagate(g2, seeds);
+    if (!ok) return { ok: false };
+    if (isSolved(g2)) return { ok: true, solved: g2, grid: g2 };
+    const decided = [];
+    for (let i = 0; i < g.length; i++) {
+      if (g[i] === UNKNOWN && g2[i] !== UNKNOWN) decided.push([i, g2[i]]);
+    }
+    return { ok: true, decided, grid: g2 };
+  }
+
+  // Probe one cell both ways. Applies forced values to g. Returns
+  // 2 = solved (g now holds the solution), 1 = progress, 0 = none.
+  // When one trial contradicts, the other trial's whole grid is
+  // adopted: its assumption is proven, so every cell it decided is
+  // forced (no re-propagation needed).
+  function probeCell(g, id, p) {
+    const a = trial(g, id, p, FILLED);
+    if (a.ok && a.solved) { g.set(a.solved); return 2; }
+    const b = trial(g, id, p, EMPTY);
+    if (b.ok && b.solved) { g.set(b.solved); return 2; }
+    if (!a.ok) { g.set(b.grid); return 1; }
+    if (!b.ok) { g.set(a.grid); return 1; }
+    const inB = new Map();
+    for (const [i, v] of b.decided) inB.set(i, v);
+    const forced = [];
+    for (const [i, v] of a.decided) {
+      if (inB.get(i) === v) forced.push([i, v]);
+    }
+    if (forced.length === 0) return 0;
+    const seeds2 = [];
+    for (const [i, v] of forced) {
+      g[i] = v;
+      seeds2.push(Math.floor(i / w), h + (i % w));
+    }
+    propagate(g, seeds2);
+    return 1;
+  }
+
+  // Pick probe cells: from the lines with the fewest unknown cells,
+  // up to `perLine` cells per line (the unknown cells whose fill
+  // fraction is nearest one half — the most informative splits), up to
+  // `limit` cells total. Deterministic order.
+  function pickProbeCells(g, limit, perLine) {
+    const lines = [];
+    for (let id = 0; id < totalLines; id++) {
+      const n = getLine(g, id);
+      let unk = 0;
+      for (let p = 0; p < n; p++) if (S.line[p] === UNKNOWN) unk++;
+      if (unk > 0) lines.push([unk, id]);
+    }
+    lines.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cands = [];
+    for (const [, id] of lines) {
+      if (cands.length >= limit) break;
+      const n = getLine(g, id);
+      const cl = lineClues(id);
+      const cnt = countLine(S.line.subarray(0, n), cl, S);
+      if (cnt === 0) continue;
+      const fc = fillCounts(S.line.subarray(0, n), cl, S);
+      const cells = [];
+      for (let p = 0; p < n; p++) {
+        if (S.line[p] !== UNKNOWN) continue;
+        cells.push([Math.abs(fc[p] / cnt - 0.5), p]);
+      }
+      cells.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      for (let t = 0; t < Math.min(perLine, cells.length); t++) {
+        cands.push([id, cells[t][1]]);
+        if (cands.length >= limit) break;
+      }
+    }
+    return cands;
+  }
+
+  // Try probe cells in order until one makes progress (or solves).
+  // Returns 2 = solved, 1 = progress, 0 = none. Stops the sweep when
+  // the round's work budget is spent.
+  function tryProbeCells(g, cands, roundWorkStart, roundWorkCap) {
+    for (const [id, p] of cands) {
+      if (WORK.n - roundWorkStart >= roundWorkCap) return 0;
+      if (outOfWork()) return 0;
+      DBG.cells++;
+      const r = probeCell(g, id, p);
+      if (r === 2) return 2;
+      if (r === 1) { DBG.progress++; return 1; }
+    }
+    return 0;
+  }
+
+  // Full probing sweep: every unknown cell, in index order, tried both
+  // ways; repeat passes until a full pass moves nothing. Far stronger
+  // than candidate probing on medium puzzles (it cracks the 40-50
+  // tier), but a whole sweep over a 60-70 puzzle costs too much for
+  // the one cell it usually decides, so the caller only uses it for
+  // puzzles under 2500 cells. Returns 2 = solved, 0 = stall / out of
+  // work, -1 = contradiction.
+  function probeFull(g) {
+    let passes = 0;
+    while (passes < 50) {
+      if (outOfWork()) return 0;
+      if (!propagate(g, null)) return -1;
+      if (isSolved(g)) return 2;
+      let moved = false;
+      for (let i = 0; i < g.length; i++) {
+        if (g[i] !== UNKNOWN) continue;
+        if (outOfWork()) return 0;
+        const id = Math.floor(i / w);
+        const p = i % w;
+        DBG.cells++;
+        const r = probeCell(g, id, p);
+        if (r === 2) return 2;
+        if (r === 1) { DBG.progress++; moved = true; }
+      }
+      if (!moved) return 0;
+      DBG.rounds++;
+      passes++;
+    }
+    return 0;
+  }
+
+  // Probe rounds at the root until no candidate yields progress, the
+  // puzzle is solved, or the work cap is hit. Each round first tries
+  // the best cell of the 8 most-constrained lines, then — only when
+  // that stalls — a wide sweep over the unknown cells of the most
+  // constrained lines. Returns 2 = solved, 0 = stall / out of work,
+  // -1 = contradiction.
+  function probeRoot(g) {
+    let rounds = 0;
+    while (rounds < 300) {
+      if (outOfWork()) return 0;
+      if (!propagate(g, null)) return -1;
+      if (isSolved(g)) return 2;
+      const roundStart = WORK.n;
+      const roundCap = 20000000;
+      let r = tryProbeCells(g, pickProbeCells(g, 8, 1), roundStart, roundCap);
+      if (r === 2) return 2;
+      if (r === 0) r = tryProbeCells(g, pickProbeCells(g, 300, Infinity), roundStart, roundCap);
+      if (r === 2) return 2;
+      if (r === 0) return 0;
+      DBG.rounds++;
+      rounds++;
+    }
+    return 0;
+  }
+
   function setCell(g, id, p, val) {
     if (id < h) g[id * w + p] = val;
     else g[p * w + (id - h)] = val;
@@ -358,30 +546,49 @@ function solvePuzzle(puzzle, globalBudget) {
   // Depth-first search. Branches on the line with the fewest unknown
   // cells: whole-line placements when that line has few of them, else a
   // single cell. Budget counts nodes, never time.
-  function search(g, budget, seeds) {
+  function search(g, budget, seeds, depth) {
     if (!propagate(g, seeds)) return null;
     if (isSolved(g)) return g;
     if (budget.n <= 0) return null;
+    if (depth === 0) {
+      // Medium puzzles (under 2500 cells) get the full probing sweep:
+      // it decides nearly the whole grid there. Large puzzles keep the
+      // cheap candidate probing: a full sweep costs too much for the
+      // one cell it usually decides at 60-70 a side.
+      const pr = cells < 2500 ? probeFull(g) : probeRoot(g);
+      if (pr === 2) return g;
+      if (pr < 0) return null;
+      if (isSolved(g)) return g;
+    }
     budget.n--;
-    let bestId = -1;
-    let bestUnknown = Infinity;
+    // Branch on the most constrained line, measured by placement count:
+    // take the 5 lines with the fewest unknowns, count each one's
+    // placements, pick the smallest count. Whole-line placements are
+    // far stronger than single-cell guesses when the count is small.
+    const candLines = [];
     for (let id = 0; id < totalLines; id++) {
       const n = getLine(g, id);
       let unk = 0;
       for (let p = 0; p < n; p++) if (S.line[p] === UNKNOWN) unk++;
-      if (unk > 0 && unk < bestUnknown) {
-        bestUnknown = unk;
-        bestId = id;
-        if (unk === 1) break;
-      }
+      if (unk > 0) candLines.push([unk, id]);
+    }
+    if (candLines.length === 0) return null;
+    candLines.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let bestId = -1;
+    let bestCnt = Infinity;
+    for (const [, id] of candLines.slice(0, 5)) {
+      const n = getLine(g, id);
+      const cl = lineClues(id);
+      const cnt = countLine(S.line.subarray(0, n), cl, S);
+      if (cnt === 0) return null;
+      if (cnt < bestCnt) { bestCnt = cnt; bestId = id; }
     }
     if (bestId < 0) return null;
     const n = getLine(g, bestId);
     const cl = lineClues(bestId);
-    const cnt = countLine(S.line.subarray(0, n), cl, S);
-    if (cnt === 0) return null;
-    if (cnt > 1 && cnt <= 32) {
-      const placements = enumeratePlacements(S.line.subarray(0, n), cl, 64);
+    const cnt = bestCnt;
+    if (cnt <= 128) {
+      const placements = enumeratePlacements(S.line.subarray(0, n), cl, 256);
       if (placements.length === 0) return null;
       // Only the perpendiculars crossing cells this placement newly
       // sets can change next (the rest of the line was already set).
@@ -392,7 +599,7 @@ function solvePuzzle(puzzle, globalBudget) {
       for (const pl of placements) {
         const g2 = g.slice();
         applyPlacement(g2, bestId, pl);
-        const r = search(g2, budget, perp);
+        const r = search(g2, budget, perp, depth + 1);
         if (r) return r;
         if (budget.n <= 0) return null;
       }
@@ -418,7 +625,7 @@ function solvePuzzle(puzzle, globalBudget) {
     for (const val of [firstVal, 3 - firstVal]) {
       const g2 = g.slice();
       setCell(g2, bestId, p0, val);
-      const r = search(g2, budget, seeds2);
+      const r = search(g2, budget, seeds2, depth + 1);
       if (r) return r;
       if (budget.n <= 0) return null;
     }
@@ -432,14 +639,31 @@ function solvePuzzle(puzzle, globalBudget) {
   // fail fast instead of eating the set's 60 seconds. Small instances
   // solve in a node or two; medium ones get enough to solve when they can.
   const cells = w * h;
-  const perPuzzle = cells < 1000 ? 12000 : cells < 2500 ? 5000 : 500;
+  const workStart = WORK.n;
+  // Per-puzzle work cap: small puzzles need almost nothing, medium and
+  // large ones get a bounded share so one hard puzzle cannot starve
+  // the rest of the set.
+  WORK.base = WORK.n;
+  WORK.cap = cells < 1000 ? 5000000 : cells < 2500 ? 80000000 : 70000000;
+  const dbgStart = { rounds: DBG.rounds, progress: DBG.progress, cells: DBG.cells };
+  const perPuzzle = cells < 1000 ? 12000 : cells < 2500 ? 8000 : 800;
   const budget = { n: Math.min(perPuzzle, globalBudget.n) };
   const startBudget = budget.n;
-  const solved = search(grid, budget, null);
+  const solved = search(grid, budget, null, 0);
   globalBudget.n -= (startBudget - budget.n);
   const nodesUsed = startBudget - budget.n;
 
   const finalGrid = solved || grid;
+  if (process.env.NG_DEBUG) {
+    let unk = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unk++;
+    console.error('puzzle ' + w + 'x' + h + ' solved=' + !!solved +
+      ' nodes=' + nodesUsed + ' work=' + (WORK.n - workStart) +
+      ' rootUnknown=' + unk + '/' + grid.length +
+      ' probeRounds=' + (DBG.rounds - dbgStart.rounds) +
+      ' probeProgress=' + (DBG.progress - dbgStart.progress) +
+      ' probeCells=' + (DBG.cells - dbgStart.cells));
+  }
   for (let i = 0; i < finalGrid.length; i++) {
     if (finalGrid[i] === UNKNOWN) finalGrid[i] = EMPTY;
   }
@@ -452,7 +676,7 @@ function main() {
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   // Whole-set node budget: a hard cap on search work, shared by the ten
   // instances. Sized so the set finishes well inside 60 seconds.
-  const globalBudget = { n: 25000 };
+  const globalBudget = { n: 40000 };
   for (const id of IDS) {
     const inFile = path.join(INPUT_DIR, id, 'puzzle.txt');
     let text;
@@ -475,6 +699,7 @@ function main() {
     }
     fs.writeFileSync(path.join(outDir, 'solution.txt'), lines.join('\n') + '\n', 'utf8');
   }
+  if (process.env.NG_DEBUG) console.error('work units used: ' + WORK.n + ' (per-puzzle caps)');
 }
 
 main();
